@@ -16,9 +16,10 @@ macro_rules! i_cmp {
   ($name:ident, $reg:ident) => {
     fn $name(&mut self) -> u8 {
       let m = self.read1(self.addr);
+      let res = self.$reg.wrapping_sub(m);
       self.set(C, self.$reg >= m);
-      self.set(Z, self.$reg == m);
-      self.set(S, self.$reg < m);
+      self.set(Z, res == 0);
+      self.set(S, res & 0x80 != 0);
       0
     }
   };
@@ -26,7 +27,8 @@ macro_rules! i_cmp {
 macro_rules! i_inc {
   ($name:ident, $reg:ident) => {
     fn $name(&mut self) -> u8 {
-      self.$reg += 1;
+      // avoid panic in debug mode
+      self.$reg = self.$reg.wrapping_add(1);
       self.update_zsf(self.$reg);
       0
     }
@@ -35,7 +37,8 @@ macro_rules! i_inc {
 macro_rules! i_dec {
   ($name:ident, $reg:ident) => {
     fn $name(&mut self) -> u8 {
-      self.$reg -= 1;
+      // avoid panic in debug mode
+      self.$reg = self.$reg.wrapping_sub(1);
       self.update_zsf(self.$reg);
       0
     }
@@ -127,7 +130,12 @@ impl Cpu {
   #[inline(always)]
   fn read2(&self, addr: u16) -> u16 {
     let m = self.bus.cpu_read(addr) as u16;
-    m | ((self.bus.cpu_read(addr + 1) as u16) << 8)
+    m | ((self.bus.cpu_read(addr.wrapping_add(1)) as u16) << 8)
+  }
+  #[inline(always)]
+  fn read2_zp(&self, addr: u16) -> u16 {
+    let m = self.bus.cpu_read(addr) as u16;
+    m | (((self.bus.cpu_read((addr + 1) & 0xff)) as u16) << 8)
   }
   #[inline(always)]
   fn write(&mut self, addr: u16, val: u8) {
@@ -141,11 +149,11 @@ impl Cpu {
   fn push(&mut self, val: u8) {
     // stack start from 0x0100
     self.write(0x0100 + self.s as u16, val);
-    self.s -= 1;
+    self.s = self.s.wrapping_sub(1);
   }
   #[inline(always)]
   fn pop(&mut self) -> u8 {
-    self.s += 1;
+    self.s = self.s.wrapping_add(1);
     self.read1(0x0100 + self.s as u16)
   }
   #[inline(always)]
@@ -175,7 +183,7 @@ impl Cpu {
   }
   #[inline(always)]
   fn vf(&self) -> u8 {
-    (self.p >> 2) & 0x1
+    (self.p >> 6) & 0x1
   }
 }
 
@@ -210,7 +218,8 @@ impl Cpu {
   }
   fn abx(&mut self) -> u8 {
     let base_addr = self.read2(self.pc);
-    self.addr = base_addr + self.x as u16;
+    // 16bit wrapping
+    self.addr = base_addr.wrapping_add(self.x as u16);
     self.pc += 2;
     if base_addr & 0xff00 == self.addr & 0xff00 {
       0
@@ -220,7 +229,8 @@ impl Cpu {
   }
   fn aby(&mut self) -> u8 {
     let base_addr = self.read2(self.pc);
-    self.addr = base_addr + self.y as u16;
+    // 16bit wrapping
+    self.addr = base_addr.wrapping_add(self.y as u16);
     self.pc += 2;
     if base_addr & 0xff00 == self.addr & 0xff00 {
       0
@@ -229,6 +239,7 @@ impl Cpu {
     }
   }
   fn abs(&mut self) -> u8 {
+    // 16bit wrapping
     self.addr = self.read2(self.pc);
     self.pc += 2;
     0
@@ -243,15 +254,16 @@ impl Cpu {
     0
   }
   fn izx(&mut self) -> u8 {
-    let base_addr = self.read(self.pc) + self.x as u16;
-    self.addr = self.read2(base_addr);
+    let base_addr = (self.read(self.pc) + self.x as u16) & 0xff;
+    self.addr = self.read2_zp(base_addr);
     self.pc += 1;
     0
   }
   fn izy(&mut self) -> u8 {
     let mut base_addr = self.read(self.pc);
-    base_addr = self.read(base_addr) | (self.read(base_addr + 1) << 8);
-    self.addr = base_addr + self.y as u16;
+    base_addr = self.read2_zp(base_addr);
+    // 16bit wrapping
+    self.addr = base_addr.wrapping_add(self.y as u16);
     self.pc += 1;
     if base_addr & 0xff00 == self.addr & 0xff00 {
       0
@@ -260,13 +272,9 @@ impl Cpu {
     }
   }
   fn rel(&mut self) -> u8 {
-    let mut offset = self.read(self.pc);
-    // extend to 16 bits signed.
-    if offset & 0x80 != 0 {
-      offset |= 0xff00;
-    }
+    let offset = self.read1(self.pc) as i8;
     self.pc += 1;
-    self.addr = self.pc + offset;
+    self.addr = self.pc.wrapping_add(offset as u16);
     0
   }
 }
@@ -314,36 +322,37 @@ impl Cpu {
     1
   }
   fn sbc(&mut self) -> u8 {
-    let src = self.read(self.addr);
+    let src = self.read1(self.addr);
     // add by complement: A - m - ~C = A + ~m + C
-    let res16 = self.a as u16 + !src + self.cf() as u16;
+    let res16 = self.a as u16 + !src as u16 + self.cf() as u16;
     self.set(C, res16 > 0x00ff);
     let res8 = res16 as u8;
-    self.set(V, (res8 ^ self.a) & (!(src as u8) ^ self.a) & 0x80 != 0);
+    self.set(V, (res8 ^ self.a) & (!src ^ res8) & 0x80 != 0);
     self.a = res8;
     self.update_zsf(self.a);
     1
   }
   fn inc(&mut self) -> u8 {
-    let mut m = self.read(self.addr);
-    m += 1;
-    self.write(self.addr, m as u8);
-    self.update_zsf(m as u8);
+    let mut m = self.read1(self.addr);
+    m = m.wrapping_add(1);
+    self.write(self.addr, m);
+    self.update_zsf(m);
     0
   }
   fn dec(&mut self) -> u8 {
     // No overflow
-    let mut m = self.read(self.addr);
-    m -= 1;
-    self.write(self.addr, m as u8);
-    self.update_zsf(m as u8);
+    let mut m = self.read1(self.addr);
+    m = m.wrapping_sub(1);
+    self.write(self.addr, m);
+    self.update_zsf(m);
     0
   }
   fn cmp(&mut self) -> u8 {
     let m = self.read1(self.addr);
+    let res = self.a.wrapping_sub(m);
     self.set(C, self.a >= m);
-    self.set(Z, self.a == m);
-    self.set(S, self.a < m);
+    self.set(Z, res == 0);
+    self.set(S, res & 0x80 != 0);
     1
   }
   i_cmp!(cpx, x);
@@ -351,8 +360,8 @@ impl Cpu {
   fn bit(&mut self) -> u8 {
     let m = self.read1(self.addr);
     self.set(Z, self.a & m == 0);
-    self.set(S, (m >> 7) & 1 == 0);
-    self.set(V, (m >> 6) & 1 == 0);
+    self.set(S, (m >> 7) & 1 == 1);
+    self.set(V, (m >> 6) & 1 == 1);
     0
   }
   fn asla(&mut self) -> u8 {
@@ -439,13 +448,16 @@ impl Cpu {
   fn php(&mut self) -> u8 {
     // push NV11DIZC flags
     self.write(0x0100 + self.s as u16, self.p | 0b00110000);
-    self.s -= 1;
+    self.s = self.s.wrapping_sub(1);
     0
   }
   fn plp(&mut self) -> u8 {
-    self.s += 1;
+    self.s = self.s.wrapping_add(1);
+    // ignore bit4 and bit5
+    let bit45 = self.p & 0b00110000;
     // TODO: flag I is delayed 1 instruction
-    self.p = self.read1(0x0100 + self.s as u16);
+    self.p = self.read1(0x0100 + self.s as u16) & 0b11001111;
+    self.p |= bit45;
     0
   }
   fn jmp(&mut self) -> u8 {
@@ -478,7 +490,11 @@ impl Cpu {
     0
   }
   fn rti(&mut self) -> u8 {
-    self.p = self.pop();
+    // flag I changes immediately
+    // ignore bit4 and bit5
+    let bit45 = self.p & 0b00110000;
+    self.p = self.pop() & 0b11001111;
+    self.p |= bit45;
     self.pc = self.pop() as u16;
     self.pc |= (self.pop() as u16) << 8;
     0
@@ -611,11 +627,12 @@ impl Cpu {
   }
   fn dcp(&mut self) -> u8 {
     let mut m = self.read1(self.addr);
-    m -= 1;
+    m = m.wrapping_sub(1);
     self.write(self.addr, m);
+    let res = self.a.wrapping_sub(m);
     self.set(C, self.a >= m);
-    self.set(Z, self.a == m);
-    self.set(S, self.a < m);
+    self.set(Z, res == 0);
+    self.set(S, res & 0x80 != 0);
     0
   }
   fn axs(&mut self) -> u8 {
@@ -627,9 +644,9 @@ impl Cpu {
   }
   fn isc(&mut self) -> u8 {
     let mut m = self.read1(self.addr);
-    m += 1;
+    m = m.wrapping_add(1);
     self.write(self.addr, m);
-    let res16 = self.a as u16 + !(m as u16) + self.cf() as u16;
+    let res16 = self.a as u16 + !m as u16 + self.cf() as u16;
     self.set(C, res16 > 0x00ff);
     let res8 = res16 as u8;
     self.set(V, (res8 ^ self.a) & (!m ^ self.a) & 0x80 != 0);
@@ -657,9 +674,14 @@ impl Cpu {
     cpu
   }
   pub fn run(&mut self) {
+    let mut step: u64 = 1;
     loop {
+      if step == 8000 {
+        std::hint::black_box(1 + 1);
+      }
       self.step();
-      std::thread::sleep(std::time::Duration::from_millis(200));
+      step += 1;
+      // std::thread::sleep(std::time::Duration::from_millis(200));
     }
   }
   fn reset(&mut self) {
@@ -999,6 +1021,8 @@ mod test_cpu {
 
     let mut cpu = Cpu::load_test_rom("/home/sazareame/code/rs/nes/nestest.nes");
 
+    let mut step: u64 = 1;
+
     for line in lines {
       let line = line.unwrap();
       let caps = re.captures(&line).unwrap();
@@ -1009,14 +1033,19 @@ mod test_cpu {
       let p = u8::from_str_radix(&caps[5], 16).unwrap();
       let s = u8::from_str_radix(&caps[6], 16).unwrap();
 
-      assert_eq!(cpu.pc, pc, "pc at {:#0X}, val: {:#0X}, expected: {:#0X}", pc, cpu.pc, pc);
-      assert_eq!(cpu.a, a,   "A at {:#0X}, val: {:#0X}, expected: {:#0X}", pc, cpu.a, a);
-      assert_eq!(cpu.x, x,   "X at {:#0X}, val: {:#0X}, expected: {:#0X}", pc, cpu.x, x);
-      assert_eq!(cpu.y, y,   "Y at {:#0X}, val: {:#0X}, expected: {:#0X}", pc, cpu.y, y);
-      assert_eq!(cpu.p, p,   "P at {:#0X}, val: {:#0X}, expected: {:#0X}", pc, cpu.p, p);
-      assert_eq!(cpu.s, s,   "S at {:#0X}, val: {:#0X}, expected: {:#0X}", pc, cpu.s, s);
+      assert_eq!(cpu.pc, pc, "step {}, pc at {:#0X}, val: {:#0X}, expected: {:#0X}", step, pc, cpu.pc, pc);
+      assert_eq!(cpu.a, a,   "step {}, A at {:#0X}, val: {:#0X}, expected: {:#0X}", step, pc, cpu.a, a);
+      assert_eq!(cpu.x, x,   "step {}, X at {:#0X}, val: {:#0X}, expected: {:#0X}", step, pc, cpu.x, x);
+      assert_eq!(cpu.y, y,   "step {}, Y at {:#0X}, val: {:#0X}, expected: {:#0X}", step, pc, cpu.y, y);
+      assert_eq!(cpu.p, p,   "step {}, P at {:#0X}, val: {:#0X}, expected: {:#0X}", step, pc, cpu.p, p);
+      assert_eq!(cpu.s, s,   "step {}, S at {:#0X}, val: {:#0X}, expected: {:#0X}", step, pc, cpu.s, s);
 
       cpu.step();
+      step += 1;
+      // This test ends up at step 8981, where cpu writes to APU regs.
+      if step == 8981 {
+        break;
+      }
     }
   }
 }
